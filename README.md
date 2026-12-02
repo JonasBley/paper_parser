@@ -1,6 +1,6 @@
 # Literature digest tool, version 2
 
-A resumable literature monitor and historical backfill tool for arXiv (via the official OAI-PMH v2.0 harvester by default) and 23 journals in Crossref. Classifications use any local or hosted OpenAI-compatible chat endpoint (such as Ollama, LM Studio, or GWDG SAIA); embeddings run locally with `sentence-transformers`. No service calls occur when importing the module or displaying help.
+A resumable literature monitor and historical backfill tool for arXiv (via the official OAI-PMH v2.0 harvester by default) and 37 journals in Crossref. Classifications use any local or hosted OpenAI-compatible chat endpoint (such as Ollama, LM Studio, or GWDG SAIA); embeddings run locally with `sentence-transformers`. No service calls occur when importing the module or displaying help.
 
 ## Setup
 
