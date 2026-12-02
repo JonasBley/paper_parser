@@ -1,4 +1,5 @@
 """Run on the same computer/environment as the literature pipeline."""
+import os
 import time
 import urllib.error
 import urllib.parse
@@ -18,8 +19,9 @@ TESTS = [
     ('Current pipeline query', BASE + 'search_query=' + urllib.parse.quote(QUERY)
      + '&sortBy=submittedDate&sortOrder=descending&start=0&max_results=200'),
 ]
+CONTACT_EMAIL = os.environ.get('CONTACT_EMAIL', '')
 HEADERS = {
-    'User-Agent': 'LiteratureScraper/1.0 (mailto:jonas.bley@uni-leipzig.de)',
+    'User-Agent': f'LiteratureDigest/2.0 (mailto:{CONTACT_EMAIL})' if CONTACT_EMAIL else 'LiteratureDigest/2.0',
     'Accept': 'application/atom+xml, application/xml;q=0.9, */*;q=0.8',
 }
 RESPONSE_HEADERS = (

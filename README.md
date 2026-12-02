@@ -1,45 +1,65 @@
 # Literature digest tool, version 2
 
-A resumable literature monitor and historical backfill tool for arXiv and the original 23 journals in Crossref. Classifications use LM Studio locally by default; embeddings also run locally. No service calls occur when importing the module or displaying help.
+A resumable literature monitor and historical backfill tool for arXiv (via the official OAI-PMH v2.0 harvester by default) and 23 journals in Crossref. Classifications use any local or hosted OpenAI-compatible chat endpoint (such as Ollama, LM Studio, or GWDG SAIA); embeddings run locally with `sentence-transformers`. No service calls occur when importing the module or displaying help.
 
 ## Setup
 
-Use Python 3.11 or 3.12 in a virtual environment for broad machine-learning package compatibility. Install the included requirements. The first evaluation downloads the configured embedding model; allow sufficient disk space and network access.
+Create a Python virtual environment and install dependencies. On machines with a local GPU running Ollama/LM Studio, installing CPU-only PyTorch keeps the environment lean (~1.4 GB) and avoids competing for GPU VRAM with the LLM:
 
-```powershell
-python -m venv .venv
-.\.venv\Scripts\Activate.ps1
-python -m pip install -r requirements.txt
-$env:CONTACT_EMAIL = 'your-contact-email'
+```bash
+python3 -m venv .venv
+source .venv/bin/activate
+pip install torch --index-url https://download.pytorch.org/whl/cpu
+pip install -r requirements.txt
 ```
 
-Start the LM Studio local server and load a chat model before running the script. The default OpenAI-compatible endpoint is `http://127.0.0.1:1234/v1/chat/completions`; the default model ID is `qwen/qwen3.8-27b`, which was listed by the local server during setup. If you load another model, set `LLM_MODEL` to the ID returned by LM Studio's `/v1/models` endpoint. Override the endpoint with `LLM_API_URL` or `--llm-url`.
+Copy `.env.example` to `.env` and configure your endpoint, model, and Crossref polite-pool contact email (`.env` is gitignored and loaded automatically by `literature_digest.py` without overriding shell environment variables):
 
-The original contact email is intentionally no longer embedded in the script. Existing `LLM_API_URL`, `LLM_MODEL`, `LLM_READ_TIMEOUT_SECONDS`, and `ARXIV_CA_BUNDLE` environment settings are supported. LM Studio does not require an API key by default. For a hosted endpoint, set `LLM_API_KEY` or `SAIA_API_KEY`; TLS verification remains enabled. Do not commit API keys.
+```bash
+cp .env.example .env
+```
+
+Example `.env` for a local **Ollama** server:
+
+```dotenv
+LLM_API_URL=http://127.0.0.1:11434/v1/chat/completions
+LLM_MODEL=qwen3:30b-a3b-instruct-2507-q4_K_M
+LLM_READ_TIMEOUT_SECONDS=120
+LLM_JSON_MODE=1
+CONTACT_EMAIL=your-email@example.com
+```
+
+The first evaluation downloads the configured embedding model (`sentence-transformers/all-mpnet-base-v2`); allow sufficient disk space and network access.
+
+Supported environment variables: `LLM_API_URL`, `LLM_MODEL`, `LLM_READ_TIMEOUT_SECONDS`, `LLM_JSON_MODE`, `CONTACT_EMAIL`, `ARXIV_BACKEND` (`oai` default, or `api`), `ARXIV_CA_BUNDLE`, and `LLM_API_KEY` / `SAIA_API_KEY` (for hosted endpoints; TLS verification remains enabled). Local `localhost`/`127.0.0.1` endpoints (Ollama, LM Studio) do not require an API key. Do not commit `.env` or API keys.
 
 ### Use GWDG Academic Cloud (SAIA)
 
-The script can send classification requests to SAIA's OpenAI-compatible Chat AI API instead of LM Studio. Request a SAIA API key through the [KISSKI LLM Service](https://kisski.gwdg.de/en/leistungen/2-02-llm-service) booking page, using the email address associated with your Academic Cloud account. Keep the key private.
+The script can send classification requests to SAIA's OpenAI-compatible Chat AI API instead of a local server. Request a SAIA API key through the [KISSKI LLM Service](https://kisski.gwdg.de/en/leistungen/2-02-llm-service) booking page, using the email address associated with your Academic Cloud account. Keep the key private.
 
-In PowerShell, set the cloud endpoint, a model ID that is currently available to your account, and the key before running the script:
-
-```powershell
-$env:LLM_API_URL = 'https://chat-ai.academiccloud.de/v1/chat/completions'
-$env:LLM_MODEL = 'qwen3-30b-a3b-instruct-2507'
-$secureKey = Read-Host 'SAIA API key' -AsSecureString
-$env:SAIA_API_KEY = [System.Net.NetworkCredential]::new('', $secureKey).Password
-Remove-Variable secureKey
+```bash
+export LLM_API_URL='https://chat-ai.academiccloud.de/v1/chat/completions'
+export LLM_MODEL='qwen3-30b-a3b-instruct-2507'
+read -s -p 'SAIA API key: ' SAIA_API_KEY && export SAIA_API_KEY && echo
 
 python literature_digest.py --start 2026-09-01 --end 2026-10-01 --enrich-abstracts
 ```
 
-The model ID above is one listed in the SAIA information provided to this project; model availability can change. Check the [current SAIA model list](https://docs.hpc.gwdg.de/services/ai-services/chat-ai/models/index.html) and use the exact API model ID. `--llm-url` and `--llm-model` can also be supplied on the command line. The API key is read from `SAIA_API_KEY` (or `LLM_API_KEY`) and sent as a bearer token. These environment settings apply to the current PowerShell session.
+The model ID above is one listed in the SAIA information provided to this project; model availability can change. Check the [current SAIA model list](https://docs.hpc.gwdg.de/services/ai-services/chat-ai/models/index.html) and use the exact API model ID. `--llm-url` and `--llm-model` can also be supplied on the command line. The API key is read from `SAIA_API_KEY` (or `LLM_API_KEY`) and sent as a bearer token.
 
 SAIA's API documentation describes this API for interactive inference and recommends HPC batch inference for very large asynchronous workloads. Check your account's quota and rate-limit response headers (`x-ratelimit-limit-*`, `x-ratelimit-remaining-*`, and `ratelimit-reset`) before planning throughput. This script evaluates papers sequentially; it does not currently parallelize classification requests.
 
+## Catch up from the last database entry
+
+```bash
+python literature_digest.py --catch-up --enrich-abstracts
+```
+
+`--catch-up` (alias `--since-last`) inspects the SQLite archive for the latest covered UTC date (from monitor watermarks, completed runs, or record publication dates) and steps forward in `--chunk-days` chunks (default `12`) up to `--end` (default: today's UTC midnight). If interrupted or if a chunk fails partially, re-running `--catch-up` picks up at the next uncovered chunk with no gaps.
+
 ## Retrieve and evaluate a date window
 
-```powershell
+```bash
 python literature_digest.py --start 2026-09-01 --end 2026-10-01 --enrich-abstracts --sample-size 150
 ```
 
@@ -47,7 +67,7 @@ Dates use UTC, with an inclusive start and exclusive end: this example covers Se
 
 ## Monitor updates
 
-```powershell
+```bash
 python literature_digest.py --mode monitor --enrich-abstracts
 ```
 

@@ -281,7 +281,7 @@ class Http:
 
     def request(self, method: str, url: str, **kwargs):
         for attempt in range(self.attempts):
-            if urlparse(url).hostname == "export.arxiv.org":
+            if urlparse(url).hostname in {"export.arxiv.org", "oaipmh.arxiv.org"}:
                 time.sleep(max(0, 3.1 - (time.monotonic() - self.arxiv_last)))
                 self.arxiv_last = time.monotonic()
             try:
@@ -313,6 +313,130 @@ class Http:
     def arxiv(self, params: dict):
         return self.request("GET", "https://export.arxiv.org/api/query", params=params, timeout=(10, 60),
                             verify=os.environ.get("ARXIV_CA_BUNDLE") or True)
+
+    def arxiv_oai(self, params: dict):
+        return self.request("GET", "https://oaipmh.arxiv.org/oai", params=params, timeout=(10, 60),
+                            verify=os.environ.get("ARXIV_CA_BUNDLE") or True)
+
+
+ARXIV_TARGET_CATEGORIES = {"physics.ed-ph", "quant-ph", "physics.gen-ph"}
+ARXIV_OAI_SETS = ("physics:quant-ph", "physics:physics")
+
+
+def ingest_arxiv_oai(http: Http, db: Archive, run_id: str, start: datetime, end: datetime, monitor: bool = False) -> dict:
+    """Harvest arXiv metadata via the official OAI-PMH v2.0 endpoint (oaipmh.arxiv.org/oai)."""
+    health = {"status": "running", "received": 0, "saved": 0}
+    ns = {"o": "http://www.openarchives.org/OAI/2.0/", "x": "http://arxiv.org/OAI/arXiv/"}
+    from_date = start.date().isoformat()
+    if monitor:
+        until_dt = end - timedelta(days=1) if end.time() == datetime.min.time() and (end - start) >= timedelta(days=1) else end
+        until_date = max(start.date(), until_dt.date()).isoformat()
+    else:
+        # Widen OAI-PMH datestamp upper bound by 5 days to cover arXiv's weekend/announcement lag,
+        # then enforce exact [start, end) bounds on each record's <created> date locally.
+        until_date = (end + timedelta(days=5)).date().isoformat()
+    start_d, end_d = start.date(), end.date()
+    try:
+        for oai_set in ARXIV_OAI_SETS:
+            params: dict[str, str] = {
+                "verb": "ListRecords",
+                "metadataPrefix": "arXiv",
+                "set": oai_set,
+                "from": from_date,
+                "until": until_date,
+            }
+            seen_tokens: set[str] = set()
+            while True:
+                root = ET.fromstring(http.arxiv_oai(params).content)
+                err = root.find("o:error", ns)
+                if err is not None:
+                    code = err.attrib.get("code", "")
+                    if code == "noRecordsMatch":
+                        break
+                    raise ValueError(f"OAI-PMH error ({code}): {(err.text or '').strip()}")
+                list_el = root.find("o:ListRecords", ns)
+                if list_el is None:
+                    break
+                for rec in list_el.findall("o:record", ns):
+                    header = rec.find("o:header", ns)
+                    if header is None or header.attrib.get("status") == "deleted":
+                        continue
+                    meta = rec.find("o:metadata/x:arXiv", ns)
+                    if meta is None:
+                        continue
+                    health["received"] += 1
+                    categories = clean_text(meta.findtext("x:categories", default="", namespaces=ns)).split()
+                    if not (ARXIV_TARGET_CATEGORIES & set(categories)):
+                        continue
+                    created = clean_text(meta.findtext("x:created", default="", namespaces=ns))
+                    updated = clean_text(meta.findtext("x:updated", default="", namespaces=ns))
+                    datestamp = clean_text(header.findtext("o:datestamp", default="", namespaces=ns))
+                    if not monitor:
+                        # In backfill mode, only keep records originally created in [start, end)
+                        # rather than older preprints that merely had metadata updates.
+                        if len(created) == 10:
+                            try:
+                                cdate = parse_time(created).date()
+                                if not (start_d <= cdate < end_d):
+                                    continue
+                            except ValueError:
+                                pass
+                    aid = arxiv_id(meta.findtext("x:id", default="", namespaces=ns))
+                    if not aid:
+                        continue
+                    authors = []
+                    for a in meta.findall("x:authors/x:author", ns):
+                        parts = [
+                            clean_text(a.findtext("x:forenames", default="", namespaces=ns)),
+                            clean_text(a.findtext("x:keyname", default="", namespaces=ns)),
+                            clean_text(a.findtext("x:suffix", default="", namespaces=ns)),
+                        ]
+                        full_name = " ".join(p for p in parts if p)
+                        if full_name:
+                            authors.append({"name": full_name})
+                    doi_raw = clean_text(meta.findtext("x:doi", default="", namespaces=ns))
+                    doi = normalized_doi(doi_raw.split()[0] if doi_raw else None)
+                    abstract = clean_text(meta.findtext("x:abstract", default="", namespaces=ns))
+                    pub_date = created if len(created) == 10 else datestamp if len(datestamp) == 10 else "Unknown"
+                    record = {
+                        "title": clean_text(meta.findtext("x:title", default="", namespaces=ns)),
+                        "authors": authors,
+                        "abstract": abstract,
+                        "abstract_source": "arXiv" if abstract else None,
+                        "url": f"https://arxiv.org/abs/{aid}",
+                        "arxiv_id": aid,
+                        "doi": doi,
+                        "sources": ["arXiv"],
+                        "source_categories": categories,
+                        "publication_date": pub_date,
+                        "date_precision": "day" if pub_date != "Unknown" else "unknown",
+                        "publication_date_source": "arXiv",
+                        "observations": {
+                            "arXiv": {
+                                "created": created or None,
+                                "updated": updated or None,
+                                "datestamp": datestamp or None,
+                                "categories": categories,
+                                "backend": "oai-pmh",
+                            }
+                        },
+                    }
+                    db.upsert(record, run_id)
+                    health["saved"] += 1
+                LOG.info("arXiv OAI (%s): %s received, %s saved", oai_set, health["received"], health["saved"])
+                token_el = list_el.find("o:resumptionToken", ns)
+                token = (token_el.text or "").strip() if token_el is not None else ""
+                if not token:
+                    break
+                if token in seen_tokens:
+                    raise ValueError("OAI-PMH resumptionToken repeated")
+                seen_tokens.add(token)
+                params = {"verb": "ListRecords", "resumptionToken": token}
+        health["status"] = "complete"
+    except Exception as exc:
+        health.update(status="partial", error=f"{type(exc).__name__}: {exc}")
+        LOG.error("arXiv OAI incomplete: %s", health["error"])
+    return health
 
 
 def ingest_arxiv(http: Http, db: Archive, run_id: str, start: datetime, end: datetime) -> dict:
@@ -718,6 +842,63 @@ def benchmark(db: Archive, args):
         "note": "Category precision/recall cover classified cases only; inspect unclassified counts. Stratified samples do not estimate population prevalence."}, indent=2), encoding="utf-8")
 
 
+def load_dotenv(path: Path | None = None) -> None:
+    """Load key=value pairs from a local .env file without overriding existing env vars."""
+    env_path = path or (Path(__file__).resolve().parent / ".env")
+    if not env_path.is_file():
+        return
+    for raw in env_path.read_text(encoding="utf-8").splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, value = line.split("=", 1)
+        key = key.strip()
+        value = value.strip().strip("'\"")
+        if key:
+            os.environ.setdefault(key, value)
+
+
+def last_archive_date(db: Archive) -> datetime | None:
+    """Return the latest covered UTC timestamp in the archive (watermarks, complete runs, or latest publication_date + 1d)."""
+    candidates: list[datetime] = []
+    for (val,) in db.conn.execute("SELECT value FROM watermarks"):
+        try:
+            candidates.append(parse_time(val))
+        except ValueError:
+            continue
+    for cfg_raw, health_raw in db.conn.execute("SELECT config, health FROM runs WHERE completed_at IS NOT NULL"):
+        try:
+            cfg = json.loads(cfg_raw)
+            health = json.loads(health_raw)
+            if health and all(v.get("status") == "complete" for v in health.values()) and cfg.get("end"):
+                candidates.append(parse_time(cfg["end"]))
+        except (ValueError, TypeError, AttributeError):
+            continue
+    if candidates:
+        return max(candidates)
+    row = db.conn.execute("""
+        SELECT MAX(json_extract(data, '$.publication_date'))
+        FROM records
+        WHERE length(json_extract(data, '$.publication_date')) = 10
+          AND json_extract(data, '$.publication_date') GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]'
+    """).fetchone()
+    if row and row[0]:
+        return parse_time(row[0]) + timedelta(days=1)
+    return None
+
+
+def catch_up_windows(start: datetime, end: datetime, chunk_days: int) -> list[tuple[datetime, datetime]]:
+    """Split [start, end) into sequential forward chunks of at most chunk_days days."""
+    windows: list[tuple[datetime, datetime]] = []
+    cursor = start
+    step = timedelta(days=chunk_days)
+    while cursor < end:
+        nxt = min(end, cursor + step)
+        windows.append((cursor, nxt))
+        cursor = nxt
+    return windows
+
+
 def parser():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--db", type=Path, default=Path("literature_archive_v2.db"))
@@ -725,6 +906,8 @@ def parser():
     p.add_argument("--mode", choices=["backfill", "monitor"], default="backfill")
     p.add_argument("--start", help="UTC date/time, inclusive")
     p.add_argument("--end", help="UTC date/time, exclusive")
+    p.add_argument("--catch-up", "--since-last", dest="catch_up", action="store_true",
+                   help="Automatically run in --chunk-days chunks from the latest date in the DB up to --end (default: today UTC midnight)")
     p.add_argument("--chunk-index", type=int, default=0)
     p.add_argument("--chunk-days", type=int, default=12)
     p.add_argument("--overlap-days", type=int, default=3)
@@ -738,12 +921,16 @@ def parser():
     p.add_argument("--min-abstract-chars", type=int, default=50)
     p.add_argument("--education-threshold", type=float)
     p.add_argument("--technical-threshold", type=float)
-    p.add_argument("--json-mode", action="store_true", help="Only enable if the provider supports response_format")
+    p.add_argument("--json-mode", action=argparse.BooleanOptionalAction,
+                   default=os.environ.get("LLM_JSON_MODE", "").strip().lower() in {"1", "true", "yes"},
+                   help="Only enable if the provider supports response_format (env: LLM_JSON_MODE=1)")
     p.add_argument("--force-evaluate", action="store_true")
     p.add_argument("--resume", metavar="RUN_ID", help="Evaluate saved records from a previous run without fetching")
     p.add_argument("--ingest-only", action="store_true")
     p.add_argument("--enrich-abstracts", action="store_true", help="Try Crossref DOI lookup for missing abstracts before evaluation")
     p.add_argument("--sources", choices=["all", "arxiv", "crossref"], default="all")
+    p.add_argument("--arxiv-backend", choices=["oai", "api"], default=os.environ.get("ARXIV_BACKEND", "oai"),
+                   help="arXiv ingestion backend: official OAI-PMH harvester (oai, default) or legacy Atom API (api)")
     p.add_argument("--journal", action="append", help="Restrict to journal name; repeat to select several")
     p.add_argument("--sample-size", type=int, default=0, help="Export a stratified human-labeling CSV after the run")
     p.add_argument("--seed", type=int, default=42)
@@ -751,7 +938,81 @@ def parser():
     return p
 
 
+def _run_window(db: Archive, ap: argparse.ArgumentParser, args, start: datetime | None = None, end: datetime | None = None) -> int:
+    if args.resume:
+        row = db.conn.execute("SELECT * FROM runs WHERE id=?", (args.resume,)).fetchone()
+        if not row:
+            ap.error("Unknown run ID")
+        run_id, config, health = args.resume, json.loads(row["config"]), json.loads(row["health"])
+        LOG.info("Resuming evaluation for %s; retrieval is not repeated", run_id)
+    else:
+        assert start is not None and end is not None
+        if start >= end:
+            ap.error("Start must precede end")
+        if args.mode == "backfill" and (start.time() != datetime.min.time() or end.time() != datetime.min.time()):
+            ap.error("Backfill boundaries must be UTC midnight dates because Crossref publication filters use calendar dates")
+        config = {"mode": args.mode, "start": iso(start), "end": iso(end), "sources": args.sources, "journals": args.journal or list(JOURNALS),
+                  "llm_model": args.llm_model, "embedding_model": args.embedding_model, "prompt_version": PROMPT_VERSION, "profile_version": PROFILE_VERSION}
+        run_id = db.start_run(config)
+        expected_sources = (["arXiv"] if args.sources in {"all", "arxiv"} else []) + (["Crossref:" + n for n in (args.journal or JOURNALS)] if args.sources in {"all", "crossref"} else [])
+        health = {source: {"status": "pending", "received": 0, "saved": 0} for source in expected_sources}
+        db.conn.execute("UPDATE runs SET health=? WHERE id=?", (json.dumps(health), run_id))
+        db.conn.commit()
+        LOG.info("Run ID: %s. Raw records are saved during retrieval.", run_id)
+        http = Http(args.contact_email)
+        def source_start(source):
+            watermark = db.conn.execute("SELECT value FROM watermarks WHERE source=?", (source,)).fetchone()
+            if args.mode == "monitor" and not args.start and not args.catch_up and watermark:
+                return min(end, parse_time(watermark[0]) - timedelta(days=args.overlap_days))
+            return start
+        def checkpoint(source, result, actual_start):
+            result["window_start"] = iso(actual_start)
+            result["window_end"] = iso(end)
+            health[source] = result
+            db.conn.execute("UPDATE runs SET health=? WHERE id=?", (json.dumps(health), run_id))
+            if args.mode == "monitor" and result["status"] == "complete":
+                db.conn.execute("""INSERT INTO watermarks VALUES (?, ?) ON CONFLICT(source) DO UPDATE SET value=MAX(value, excluded.value)""", (source, iso(end)))
+            db.conn.commit()
+        if args.sources in {"all", "arxiv"}:
+            actual_start = source_start("arXiv")
+            if args.arxiv_backend == "oai":
+                arxiv_health = ingest_arxiv_oai(http, db, run_id, actual_start, end, monitor=args.mode == "monitor")
+            else:
+                arxiv_health = ingest_arxiv(http, db, run_id, actual_start, end)
+            checkpoint("arXiv", arxiv_health, actual_start)
+        if args.sources in {"all", "crossref"}:
+            for name in args.journal or JOURNALS:
+                source = "Crossref:" + name
+                actual_start = source_start(source)
+                checkpoint(source, ingest_crossref(http, db, run_id, name, JOURNALS[name], actual_start, end, args.mode == "monitor", args.contact_email), actual_start)
+        http.session.close()
+    if args.ingest_only:
+        LOG.info("Ingestion saved. Resume with --resume %s", run_id)
+        return 2 if any(h["status"] != "complete" for h in health.values()) else 0
+    http = Http(args.contact_email)
+    try:
+        if args.enrich_abstracts:
+            health["Abstract enrichment"] = enrich_missing_abstracts(http, db, run_id, args.contact_email)
+            db.conn.execute("UPDATE runs SET health=? WHERE id=?", (json.dumps(health), run_id))
+            db.conn.commit()
+        papers = evaluate(db, run_id, args, http)
+    finally:
+        http.session.close()
+    config["evaluation_settings"] = {"llm_model": args.llm_model, "embedding_model": args.embedding_model,
+                                      "education_threshold": args.education_threshold, "technical_threshold": args.technical_threshold,
+                                      "prompt_version": PROMPT_VERSION, "profile_version": PROFILE_VERSION}
+    write_reports(papers, run_id, config, health, args.output)
+    db.conn.execute("UPDATE runs SET completed_at=? WHERE id=?", (iso(now()), run_id))
+    db.conn.commit()
+    if args.sample_size:
+        export_sample(db, run_id, args)
+    incomplete = not health or any(h["status"] != "complete" for h in health.values()) or any(p["evaluation"]["status"] == "failed" for p in papers)
+    LOG.info("Run %s finished%s", run_id, " with failures / partial retrieval (see summary)" if incomplete else "")
+    return 2 if incomplete else 0
+
+
 def main(argv=None) -> int:
+    load_dotenv()
     ap = parser()
     args = ap.parse_args(argv)
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
@@ -764,78 +1025,40 @@ def main(argv=None) -> int:
             ap.error("Cosine thresholds must be finite and between -1 and 1")
     if args.journal and any(name not in JOURNALS for name in args.journal):
         ap.error("Unknown journal; use names from JOURNALS")
+    if args.catch_up and (args.start or args.resume or args.labels):
+        ap.error("--catch-up cannot be combined with --start, --resume, or --labels")
     db = Archive(args.db)
     try:
         if args.labels:
             benchmark(db, args)
             return 0
         if args.resume:
-            row = db.conn.execute("SELECT * FROM runs WHERE id=?", (args.resume,)).fetchone()
-            if not row:
-                ap.error("Unknown run ID")
-            run_id, config, health = args.resume, json.loads(row["config"]), json.loads(row["health"])
-            LOG.info("Resuming evaluation for %s; retrieval is not repeated", run_id)
-        else:
-            end = parse_time(args.end) if args.end else now().replace(hour=0, minute=0, second=0, microsecond=0) - timedelta(days=args.chunk_days * args.chunk_index)
-            start = parse_time(args.start) if args.start else end - timedelta(days=args.chunk_days)
-            if start >= end:
-                ap.error("Start must precede end")
-            if args.mode == "backfill" and (start.time() != datetime.min.time() or end.time() != datetime.min.time()):
-                ap.error("Backfill boundaries must be UTC midnight dates because Crossref publication filters use calendar dates")
-            config = {"mode": args.mode, "start": iso(start), "end": iso(end), "sources": args.sources, "journals": args.journal or list(JOURNALS),
-                      "llm_model": args.llm_model, "embedding_model": args.embedding_model, "prompt_version": PROMPT_VERSION, "profile_version": PROFILE_VERSION}
-            run_id = db.start_run(config)
-            expected_sources = (["arXiv"] if args.sources in {"all", "arxiv"} else []) + (["Crossref:" + n for n in (args.journal or JOURNALS)] if args.sources in {"all", "crossref"} else [])
-            health = {source: {"status": "pending", "received": 0, "saved": 0} for source in expected_sources}
-            db.conn.execute("UPDATE runs SET health=? WHERE id=?", (json.dumps(health), run_id))
-            db.conn.commit()
-            LOG.info("Run ID: %s. Raw records are saved during retrieval.", run_id)
-            http = Http(args.contact_email)
-            def source_start(source):
-                watermark = db.conn.execute("SELECT value FROM watermarks WHERE source=?", (source,)).fetchone()
-                if args.mode == "monitor" and not args.start and watermark:
-                    return min(end, parse_time(watermark[0]) - timedelta(days=args.overlap_days))
-                return start
-            def checkpoint(source, result, actual_start):
-                result["window_start"] = iso(actual_start)
-                result["window_end"] = iso(end)
-                health[source] = result
-                db.conn.execute("UPDATE runs SET health=? WHERE id=?", (json.dumps(health), run_id))
-                if args.mode == "monitor" and result["status"] == "complete":
-                    db.conn.execute("""INSERT INTO watermarks VALUES (?, ?) ON CONFLICT(source) DO UPDATE SET value=MAX(value, excluded.value)""", (source, iso(end)))
-                db.conn.commit()
-            if args.sources in {"all", "arxiv"}:
-                actual_start = source_start("arXiv")
-                checkpoint("arXiv", ingest_arxiv(http, db, run_id, actual_start, end), actual_start)
-            if args.sources in {"all", "crossref"}:
-                for name in args.journal or JOURNALS:
-                    source = "Crossref:" + name
-                    actual_start = source_start(source)
-                    checkpoint(source, ingest_crossref(http, db, run_id, name, JOURNALS[name], actual_start, end, args.mode == "monitor", args.contact_email), actual_start)
-            http.session.close()
-        if args.ingest_only:
-            LOG.info("Ingestion saved. Resume with --resume %s", run_id)
-            return 2 if any(h["status"] != "complete" for h in health.values()) else 0
-        http = Http(args.contact_email)
-        try:
-            if args.enrich_abstracts:
-                health["Abstract enrichment"] = enrich_missing_abstracts(http, db, run_id, args.contact_email)
-                db.conn.execute("UPDATE runs SET health=? WHERE id=?", (json.dumps(health), run_id))
-                db.conn.commit()
-            papers = evaluate(db, run_id, args, http)
-        finally:
-            http.session.close()
-        config["evaluation_settings"] = {"llm_model": args.llm_model, "embedding_model": args.embedding_model,
-                                          "education_threshold": args.education_threshold, "technical_threshold": args.technical_threshold,
-                                          "prompt_version": PROMPT_VERSION, "profile_version": PROFILE_VERSION}
-        write_reports(papers, run_id, config, health, args.output)
-        db.conn.execute("UPDATE runs SET completed_at=? WHERE id=?", (iso(now()), run_id))
-        db.conn.commit()
-        if args.sample_size:
-            export_sample(db, run_id, args)
-        incomplete = not health or any(h["status"] != "complete" for h in health.values()) or any(p["evaluation"]["status"] == "failed" for p in papers)
-        LOG.info("Run %s finished%s", run_id, " with failures / partial retrieval (see summary)" if incomplete else "")
-        return 2 if incomplete else 0
+            return _run_window(db, ap, args)
+        if args.catch_up:
+            target_end = parse_time(args.end) if args.end else now().replace(hour=0, minute=0, second=0, microsecond=0)
+            target_start = last_archive_date(db)
+            if target_start is None:
+                target_start = target_end - timedelta(days=args.chunk_days)
+                LOG.info("No previous archive dates found; starting from %s", iso(target_start))
+            if args.mode == "backfill":
+                target_start = target_start.replace(hour=0, minute=0, second=0, microsecond=0)
+                if target_end.time() != datetime.min.time():
+                    ap.error("Backfill boundaries must be UTC midnight dates because Crossref publication filters use calendar dates")
+            if target_start >= target_end:
+                LOG.info("Archive is already up to date through %s; nothing to run.", iso(target_start))
+                return 0
+            windows = catch_up_windows(target_start, target_end, args.chunk_days)
+            LOG.info("Catch-up plan: %s chunk(s) covering %s to %s", len(windows), iso(target_start), iso(target_end))
+            for idx, (win_start, win_end) in enumerate(windows, 1):
+                LOG.info("Catch-up chunk %s/%s: %s to %s", idx, len(windows), iso(win_start), iso(win_end))
+                rc = _run_window(db, ap, args, win_start, win_end)
+                if rc != 0:
+                    LOG.warning("Stopping catch-up after chunk %s/%s exited with code %s", idx, len(windows), rc)
+                    return rc
+            return 0
+        end = parse_time(args.end) if args.end else now().replace(hour=0, minute=0, second=0, microsecond=0) - timedelta(days=args.chunk_days * args.chunk_index)
+        start = parse_time(args.start) if args.start else end - timedelta(days=args.chunk_days)
+        return _run_window(db, ap, args, start, end)
     except KeyboardInterrupt:
         LOG.warning("Interrupted. Saved records/evaluations remain available; resume using the logged run ID.")
         return 130

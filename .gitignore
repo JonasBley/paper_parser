@@ -1,0 +1,22 @@
+# Python & virtual environments
+.venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+
+# Local secrets & configuration
+.env
+
+# Local SQLite archives & generated digests
+*.db
+*.db-wal
+*.db-shm
+digests/
+digest_education/
+other_digests/
+
+# Editor / IDE files
+.idea/
+.vscode/
+*.code-workspace
