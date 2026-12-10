@@ -747,15 +747,26 @@ def route(paper: dict) -> str:
     return "other"
 
 
+BUCKET_FOLDERS = {
+    "education": "digest_education",
+    "technical": "digest_technical",
+    "other": "other_digests",
+    "skipped": "other_digests",
+    "needs_review": "digest_failed",
+    "failed": "digest_failed",
+}
+
+
 def write_reports(papers: list[dict], run_id: str, config: dict, health: dict, folder: Path):
-    folder.mkdir(parents=True, exist_ok=True)
+    other_dir = folder / "other_digests"
+    other_dir.mkdir(parents=True, exist_ok=True)
     stem = f"{config['start'][:10]}_to_{config['end'][:10]}_{run_id}"
     summary = {"run_id": run_id, "config": config, "sources": health, "unique_records": len(papers),
                "changes": {k: sum(p["change"] == k for p in papers) for k in ("new", "updated", "unchanged")},
                "evaluations": {k: sum(p["evaluation"]["status"] == k for p in papers) for k in ("classified", "needs_review", "failed", "skipped")},
                "missing_abstracts": sum(not p.get("abstract") for p in papers), "cached_evaluations": sum(p["evaluation_cached"] for p in papers)}
-    (folder / f"summary_{stem}.json").write_text(json.dumps(summary, indent=2, ensure_ascii=False), encoding="utf-8")
-    (folder / f"papers_{stem}.json").write_text(json.dumps(papers, indent=2, ensure_ascii=False), encoding="utf-8")
+    (other_dir / f"summary_{stem}.json").write_text(json.dumps(summary, indent=2, ensure_ascii=False), encoding="utf-8")
+    (other_dir / f"papers_{stem}.json").write_text(json.dumps(papers, indent=2, ensure_ascii=False), encoding="utf-8")
     complete = all(v["status"] == "complete" for v in health.values()) if health else False
     preamble = [f"# Literature digest: {config['start']} to {config['end']}", "",
                 f"Run: {run_id}. Retrieval: {'complete' if complete else 'PARTIAL / not retrieved'}. Mode: {config['mode']}.",
@@ -795,8 +806,10 @@ def write_reports(papers: list[dict], run_id: str, config: dict, health: dict, f
                     lines.append("**Ranking note:** embedding input exceeded the model token limit.")
                 lines.append(f"**Evaluation:** {md(e.get('model', 'Not called'))}; prompt {md(e.get('prompt_version', 'n/a'))}; embedding {md(e.get('embedding_model', 'Unknown'))}; {md(e.get('evaluated_at', 'Unknown'))}")
                 lines += ([f"[Read paper](<{url}>)"] if url else []) + ["", "<details>", "<summary>Abstract</summary>", "", md(p.get("abstract") or "Abstract unavailable"), "", "</details>", "", "---", ""]
-        (folder / f"digest_{bucket}_{stem}.md").write_text("\n".join(lines), encoding="utf-8")
-    LOG.info("Reports written to %s", folder.resolve())
+        target_dir = folder / BUCKET_FOLDERS[bucket]
+        target_dir.mkdir(parents=True, exist_ok=True)
+        (target_dir / f"digest_{bucket}_{stem}.md").write_text("\n".join(lines), encoding="utf-8")
+    LOG.info("Reports written under %s (digest_education, digest_technical, other_digests, digest_failed)", folder.resolve())
 
 
 def export_sample(db: Archive, run_id: str, args):
@@ -812,8 +825,9 @@ def export_sample(db: Archive, run_id: str, args):
         for group in strata:
             if group and len(selected) < args.sample_size:
                 selected.append(group.pop())
-    path = args.output / f"label_sample_{run_id}.csv"
-    args.output.mkdir(parents=True, exist_ok=True)
+    sample_dir = args.output / "other_digests"
+    sample_dir.mkdir(parents=True, exist_ok=True)
+    path = sample_dir / f"label_sample_{run_id}.csv"
     fields = ["id", "title", "abstract", "sources", "human_relevant", "human_Educational Focus", *["human_" + k for k in BOOLEAN_FIELDS if k != "Educational Focus"]]
     with path.open("w", newline="", encoding="utf-8-sig") as handle:
         writer = csv.DictWriter(handle, fieldnames=fields)
@@ -923,7 +937,8 @@ def catch_up_windows(start: datetime, end: datetime, chunk_days: int) -> list[tu
 def parser():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--db", type=Path, default=Path("literature_archive_v2.db"))
-    p.add_argument("--output", type=Path, default=Path("digests"))
+    p.add_argument("--output", type=Path, default=Path("."),
+                   help="Base directory for digest_education/, digest_technical/, other_digests/, and digest_failed/ (default: .)")
     p.add_argument("--mode", choices=["backfill", "monitor"], default="backfill")
     p.add_argument("--start", help="UTC date/time, inclusive")
     p.add_argument("--end", help="UTC date/time, exclusive")

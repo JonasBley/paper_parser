@@ -309,6 +309,30 @@ class ArchiveAndConfigTests(unittest.TestCase):
             finally:
                 db.close()
 
+    def test_write_reports_routes_to_category_folders(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            config = {"mode": "backfill", "start": "2026-12-07T00:00:00+00:00", "end": "2026-12-10T00:00:00+00:00"}
+            health = {"arXiv": {"status": "complete", "received": 1, "saved": 1}}
+            papers = [{
+                "id": "p1", "title": "Quantum Ed", "abstract": "Teaching qubits.", "sources": ["arXiv"],
+                "authors": [{"name": "Jane Doe"}], "url": "https://arxiv.org/abs/2612.00001",
+                "publication_date": "2026-12-08", "date_precision": "day", "change": "new",
+                "evaluation": {"status": "classified", "labels": valid_payload(), "reasoning": "Edu.",
+                               "education_score": 0.8, "technical_score": 0.2, "best_profile": "Quantum"},
+                "evaluation_cached": False,
+            }]
+            ld.write_reports(papers, "run123", config, health, base)
+            stem = "2026-12-07_to_2026-12-10_run123"
+            self.assertTrue((base / "digest_education" / f"digest_education_{stem}.md").exists())
+            self.assertTrue((base / "digest_technical" / f"digest_technical_{stem}.md").exists())
+            self.assertTrue((base / "other_digests" / f"digest_other_{stem}.md").exists())
+            self.assertTrue((base / "other_digests" / f"digest_skipped_{stem}.md").exists())
+            self.assertTrue((base / "other_digests" / f"summary_{stem}.json").exists())
+            self.assertTrue((base / "other_digests" / f"papers_{stem}.json").exists())
+            self.assertTrue((base / "digest_failed" / f"digest_needs_review_{stem}.md").exists())
+            self.assertTrue((base / "digest_failed" / f"digest_failed_{stem}.md").exists())
+
 
 if __name__ == "__main__":
     unittest.main()

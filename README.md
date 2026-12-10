@@ -119,7 +119,13 @@ Use the same model, endpoint, input-length and threshold settings as the evaluat
 
 The default SQLite archive is `literature_archive_v2.db`. It is deliberately separate from the old `literature_archive.db`, preserving your existing archive. Version 1 databases are not migrated automatically. Rerun the needed date windows into version 2, or implement an explicit migration if you need to preserve old classifications.
 
-Each run writes JSON summaries, a full paper/evaluation export, and Markdown digests for education, technical work, review, failures, skips, and other records. Files include both window dates and a unique run ID. Each digest separates new, updated, and unchanged records and keeps full abstracts in expandable details. Blank categories still produce a report, so a missing file does not masquerade as zero results.
+Each run writes Markdown digests and JSON exports into category folders under `--output` (default `.`):
+- `digest_education/`: `digest_education_*.md`
+- `digest_technical/`: `digest_technical_*.md`
+- `other_digests/`: `digest_other_*.md`, `digest_skipped_*.md`, `summary_*.json`, `papers_*.json`, and `label_sample_*.csv`
+- `digest_failed/`: `digest_needs_review_*.md`, `digest_failed_*.md`
+
+Files include both window dates and a unique run ID. Each digest separates new, updated, and unchanged records and keeps full abstracts in expandable details. Blank categories still produce a report, so a missing file does not masquerade as zero results.
 
 Records have structured authors, normalized DOI/arXiv identifiers, provenance, date precision, observation timestamps, and refreshed metadata. DOI links bridge publisher and preprint records when arXiv supplies a DOI. Unlinked preprints are not merged by fuzzy titles; this avoids false merges but can leave duplicates until a DOI bridge arrives. Publisher abstracts are preferred when available. Report change counts describe source metadata changes, not changes to the model's judgment.
 
