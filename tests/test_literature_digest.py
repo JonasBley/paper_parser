@@ -148,6 +148,7 @@ class ArchiveAndConfigTests(unittest.TestCase):
             max_input_chars=20000,
             min_abstract_chars=50,
             json_mode=True,
+            reasoning_effort="none",
         )
         paper = {
             "title": "Teaching qubits with polarization",
@@ -159,6 +160,7 @@ class ArchiveAndConfigTests(unittest.TestCase):
         self.assertEqual(result["status"], "classified")
         self.assertTrue(result["labels"]["Educational Focus"])
         self.assertEqual(http.calls[0][2]["json"]["response_format"], {"type": "json_object"})
+        self.assertEqual(http.calls[0][2]["json"]["reasoning_effort"], "none")
 
     def test_last_archive_date_and_catch_up_windows(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -270,6 +272,40 @@ class ArchiveAndConfigTests(unittest.TestCase):
                 self.assertEqual(papers[0]["arxiv_id"], "2610.00001")
                 self.assertEqual(papers[0]["authors"], [{"name": "Jane Doe"}])
                 self.assertEqual(papers[0]["doi"], "10.1103/physrevphyseducres.22.010101")
+            finally:
+                db.close()
+
+    def test_ingest_arxiv_oai_omits_future_until_date(self):
+        empty = b"""<?xml version="1.0" encoding="UTF-8"?>
+        <OAI-PMH xmlns="http://www.openarchives.org/OAI/2.0/">
+          <error code="noRecordsMatch">No matching records</error>
+        </OAI-PMH>"""
+
+        class FakeHttp:
+            def __init__(self):
+                self.calls = []
+
+            def arxiv_oai(self, params):
+                self.calls.append(dict(params))
+                return SimpleNamespace(content=empty)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            db = ld.Archive(Path(tmp) / "test.db")
+            try:
+                rid = db.start_run({"mode": "backfill"})
+                http = FakeHttp()
+                fixed_now = ld.parse_time("2026-12-10T06:00:00+00:00")
+                with patch.object(ld, "now", return_value=fixed_now):
+                    health = ld.ingest_arxiv_oai(
+                        http, db, rid,
+                        ld.parse_time("2026-11-25T00:00:00+00:00"),
+                        ld.parse_time("2026-12-07T00:00:00+00:00"),
+                        monitor=False,
+                    )
+                self.assertEqual(health["status"], "complete")
+                self.assertTrue(http.calls)
+                for call in http.calls:
+                    self.assertNotIn("until", call)
             finally:
                 db.close()
 

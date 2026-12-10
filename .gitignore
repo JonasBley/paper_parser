@@ -13,7 +13,6 @@ __pycache__/
 *.db-wal
 *.db-shm
 digests/
-digest_education/
 other_digests/
 
 # Editor / IDE files

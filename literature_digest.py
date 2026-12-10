@@ -340,11 +340,14 @@ def ingest_arxiv_oai(http: Http, db: Archive, run_id: str, start: datetime, end:
     from_date = start.date().isoformat()
     if monitor:
         until_dt = end - timedelta(days=1) if end.time() == datetime.min.time() and (end - start) >= timedelta(days=1) else end
-        until_date = max(start.date(), until_dt.date()).isoformat()
+        until_d = max(start.date(), until_dt.date())
     else:
         # Widen OAI-PMH datestamp upper bound by 5 days to cover arXiv's weekend/announcement lag,
         # then enforce exact [start, end) bounds on each record's <created> date locally.
-        until_date = (end + timedelta(days=5)).date().isoformat()
+        until_d = (end + timedelta(days=5)).date()
+    # arXiv OAI-PMH rejects 'until' dates later than its latest datestamp (including future buffers
+    # or UTC-vs-US-Eastern midnight skew). Omitting 'until' harvests cleanly through latest records.
+    until_date = until_d.isoformat() if until_d < now().date() else None
     start_d, end_d = start.date(), end.date()
     try:
         for oai_set in ARXIV_OAI_SETS:
@@ -353,8 +356,9 @@ def ingest_arxiv_oai(http: Http, db: Archive, run_id: str, start: datetime, end:
                 "metadataPrefix": "arXiv",
                 "set": oai_set,
                 "from": from_date,
-                "until": until_date,
             }
+            if until_date is not None:
+                params["until"] = until_date
             seen_tokens: set[str] = set()
             while True:
                 root = ET.fromstring(http.arxiv_oai(params).content)
@@ -595,12 +599,16 @@ def validate_classification(text: str) -> dict:
 
 
 def evaluation_key(paper: dict, args) -> str:
-    return digest({"title": paper["title"], "abstract": paper.get("abstract", ""),
-                   "source_categories": paper.get("source_categories", []), "prompt": digest(SYSTEM_PROMPT),
-                   "model": args.llm_model, "endpoint": args.llm_url, "embedding_model": args.embedding_model,
-                   "profiles": PROFILES, "profile_version": PROFILE_VERSION, "education_threshold": args.education_threshold,
-                   "technical_threshold": args.technical_threshold, "max_chars": args.max_input_chars,
-                   "min_abstract_chars": args.min_abstract_chars})
+    data = {"title": paper["title"], "abstract": paper.get("abstract", ""),
+            "source_categories": paper.get("source_categories", []), "prompt": digest(SYSTEM_PROMPT),
+            "model": args.llm_model, "endpoint": args.llm_url, "embedding_model": args.embedding_model,
+            "profiles": PROFILES, "profile_version": PROFILE_VERSION, "education_threshold": args.education_threshold,
+            "technical_threshold": args.technical_threshold, "max_chars": args.max_input_chars,
+            "min_abstract_chars": args.min_abstract_chars}
+    reasoning_effort = getattr(args, "reasoning_effort", None)
+    if reasoning_effort:
+        data["reasoning_effort"] = reasoning_effort
+    return digest(data)
 
 
 def rank_papers(papers: list[dict], db: Archive, model_name: str, batch_size: int) -> dict:
@@ -662,6 +670,9 @@ def classify(http: Http, paper: dict, args, api_key: str) -> dict:
                 {"role": "user", "content": full[:args.max_input_chars]}], "temperature": 0.0, "stream": False, "max_tokens": 1600}
     if args.json_mode:
         payload["response_format"] = {"type": "json_object"}
+    reasoning_effort = getattr(args, "reasoning_effort", None)
+    if reasoning_effort:
+        payload["reasoning_effort"] = reasoning_effort
     error = "Unknown classification error"
     for attempt in range(2):
         try:
@@ -934,6 +945,9 @@ def parser():
     p.add_argument("--json-mode", action=argparse.BooleanOptionalAction,
                    default=os.environ.get("LLM_JSON_MODE", "").strip().lower() in {"1", "true", "yes"},
                    help="Only enable if the provider supports response_format (env: LLM_JSON_MODE=1)")
+    p.add_argument("--reasoning-effort",
+                   default=os.environ.get("LLM_REASONING_EFFORT", "").strip() or None,
+                   help="Optional reasoning_effort sent to reasoning-capable endpoints (e.g. none, low, medium, high; env: LLM_REASONING_EFFORT)")
     p.add_argument("--force-evaluate", action="store_true")
     p.add_argument("--resume", metavar="RUN_ID", help="Evaluate saved records from a previous run without fetching")
     p.add_argument("--ingest-only", action="store_true")
