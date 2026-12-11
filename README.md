@@ -57,6 +57,18 @@ python literature_digest.py --catch-up --enrich-abstracts
 
 `--catch-up` (alias `--since-last`) inspects the SQLite archive for the latest covered UTC date (from monitor watermarks, completed runs, or record publication dates) and steps forward in `--chunk-days` chunks (default `12`) up to `--end` (default: today's UTC midnight). If interrupted or if a chunk fails partially, re-running `--catch-up` picks up at the next uncovered chunk with no gaps.
 
+## Dig deeper into the past (continuous resumable backfill)
+
+```bash
+python literature_digest.py --dig-back --enrich-abstracts
+```
+
+`--dig-back` (alias `--backfill-past`) inspects the SQLite archive for the earliest completed UTC date and continuously steps backward in `--chunk-days` chunks (default `12`) until you stop it with `Ctrl-C` or `SIGTERM` (or until it reaches an optional `--start YYYY-MM-DD` floor or `--max-chunks N` limit).
+
+- **Stop and reopen anytime:** Every retrieved record and evaluation commits immediately. If you stop mid-chunk and run `--dig-back` again later, it automatically detects and resumes the interrupted chunk (without re-fetching sources or re-evaluating already-classified papers), finishes it, and keeps digging older chunks with no gaps.
+- **Independent of `--catch-up`:** Digging backward never changes the forward catch-up watermark, so you can alternate `--catch-up` (new papers) and `--dig-back` (older history) freely.
+- **Safety guard:** Minor per-paper JSON failures (`< 5%` with complete retrieval) are logged and do not halt the loop, whereas incomplete source retrieval or high LLM failure rates (`>= 5%`) stop cleanly so gaps are never skipped.
+
 ## Retrieve and evaluate a date window
 
 ```bash

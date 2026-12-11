@@ -11,6 +11,7 @@ import math
 import os
 import random
 import re
+import signal
 import sqlite3
 import time
 import xml.etree.ElementTree as ET
@@ -893,6 +894,12 @@ def load_dotenv(path: Path | None = None) -> None:
             os.environ.setdefault(key, value)
 
 
+def _retrieval_sources_complete(health: dict) -> bool:
+    """Return True if at least one primary retrieval source exists and all primary retrieval sources completed."""
+    retrieval = {k: v for k, v in health.items() if k != "Abstract enrichment"}
+    return bool(retrieval) and all(isinstance(v, dict) and v.get("status") == "complete" for v in retrieval.values())
+
+
 def last_archive_date(db: Archive) -> datetime | None:
     """Return the latest covered UTC timestamp in the archive (watermarks, complete runs, or latest publication_date + 1d)."""
     candidates: list[datetime] = []
@@ -905,7 +912,7 @@ def last_archive_date(db: Archive) -> datetime | None:
         try:
             cfg = json.loads(cfg_raw)
             health = json.loads(health_raw)
-            if health and all(v.get("status") == "complete" for v in health.values()) and cfg.get("end"):
+            if _retrieval_sources_complete(health) and cfg.get("end"):
                 candidates.append(parse_time(cfg["end"]))
         except (ValueError, TypeError, AttributeError):
             continue
@@ -919,6 +926,56 @@ def last_archive_date(db: Archive) -> datetime | None:
     """).fetchone()
     if row and row[0]:
         return parse_time(row[0]) + timedelta(days=1)
+    return None
+
+
+def earliest_archive_date(db: Archive) -> datetime | None:
+    """Return the earliest covered UTC timestamp in the archive (oldest complete run start, or earliest publication_date)."""
+    candidates: list[datetime] = []
+    for cfg_raw, health_raw in db.conn.execute("SELECT config, health FROM runs WHERE completed_at IS NOT NULL"):
+        try:
+            cfg = json.loads(cfg_raw)
+            health = json.loads(health_raw)
+            if _retrieval_sources_complete(health) and cfg.get("start"):
+                candidates.append(parse_time(cfg["start"]))
+        except (ValueError, TypeError, AttributeError):
+            continue
+    if candidates:
+        return min(candidates)
+    row = db.conn.execute("""
+        SELECT MIN(json_extract(data, '$.publication_date'))
+        FROM records
+        WHERE length(json_extract(data, '$.publication_date')) = 10
+          AND json_extract(data, '$.publication_date') GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]'
+    """).fetchone()
+    if row and row[0]:
+        return parse_time(row[0])
+    return None
+
+
+def find_resumable_run(db: Archive, end: datetime, args) -> tuple[str, datetime, datetime] | None:
+    """Find the latest interrupted run ending at `end` whose source retrieval completed cleanly."""
+    expected_sources = (["arXiv"] if args.sources in {"all", "arxiv"} else []) + (
+        ["Crossref:" + n for n in (args.journal or JOURNALS)] if args.sources in {"all", "crossref"} else []
+    )
+    expected_journals = args.journal or list(JOURNALS)
+    for row in db.conn.execute("SELECT id, config, health FROM runs WHERE completed_at IS NULL ORDER BY started_at DESC"):
+        try:
+            cfg = json.loads(row["config"])
+            health = json.loads(row["health"] or "{}")
+            if cfg.get("mode") != args.mode or cfg.get("sources") != args.sources:
+                continue
+            if cfg.get("journals") != expected_journals:
+                continue
+            if not cfg.get("start") or not cfg.get("end"):
+                continue
+            r_start, r_end = parse_time(cfg["start"]), parse_time(cfg["end"])
+            if r_end != end or r_start >= r_end:
+                continue
+            if expected_sources and all(health.get(s, {}).get("status") == "complete" for s in expected_sources):
+                return row["id"], r_start, r_end
+        except (ValueError, TypeError, AttributeError):
+            continue
     return None
 
 
@@ -944,6 +1001,10 @@ def parser():
     p.add_argument("--end", help="UTC date/time, exclusive")
     p.add_argument("--catch-up", "--since-last", dest="catch_up", action="store_true",
                    help="Automatically run in --chunk-days chunks from the latest date in the DB up to --end (default: today UTC midnight)")
+    p.add_argument("--dig-back", "--backfill-past", dest="dig_back", action="store_true",
+                   help="Continuously dig backward into the past in --chunk-days chunks from the earliest date in the DB until stopped (auto-resumes interrupted chunks)")
+    p.add_argument("--max-chunks", type=int, default=None,
+                   help="Optional maximum number of chunks to complete in --dig-back mode before stopping cleanly")
     p.add_argument("--chunk-index", type=int, default=0)
     p.add_argument("--chunk-days", type=int, default=12)
     p.add_argument("--overlap-days", type=int, default=3)
@@ -977,12 +1038,21 @@ def parser():
     return p
 
 
-def _run_window(db: Archive, ap: argparse.ArgumentParser, args, start: datetime | None = None, end: datetime | None = None) -> int:
-    if args.resume:
-        row = db.conn.execute("SELECT * FROM runs WHERE id=?", (args.resume,)).fetchone()
+def _run_window(
+    db: Archive,
+    ap: argparse.ArgumentParser,
+    args,
+    start: datetime | None = None,
+    end: datetime | None = None,
+    resume_run_id: str | None = None,
+    stats_out: dict | None = None,
+) -> int:
+    active_resume = resume_run_id or args.resume
+    if active_resume:
+        row = db.conn.execute("SELECT * FROM runs WHERE id=?", (active_resume,)).fetchone()
         if not row:
             ap.error("Unknown run ID")
-        run_id, config, health = args.resume, json.loads(row["config"]), json.loads(row["health"])
+        run_id, config, health = active_resume, json.loads(row["config"]), json.loads(row["health"])
         LOG.info("Resuming evaluation for %s; retrieval is not repeated", run_id)
     else:
         assert start is not None and end is not None
@@ -1030,7 +1100,7 @@ def _run_window(db: Archive, ap: argparse.ArgumentParser, args, start: datetime 
         return 2 if any(h["status"] != "complete" for h in health.values()) else 0
     http = Http(args.contact_email)
     try:
-        if args.enrich_abstracts:
+        if args.enrich_abstracts and not (active_resume and health.get("Abstract enrichment", {}).get("status") == "complete"):
             health["Abstract enrichment"] = enrich_missing_abstracts(http, db, run_id, args.contact_email)
             db.conn.execute("UPDATE runs SET health=? WHERE id=?", (json.dumps(health), run_id))
             db.conn.commit()
@@ -1045,7 +1115,12 @@ def _run_window(db: Archive, ap: argparse.ArgumentParser, args, start: datetime 
     db.conn.commit()
     if args.sample_size:
         export_sample(db, run_id, args)
-    incomplete = not health or any(h["status"] != "complete" for h in health.values()) or any(p["evaluation"]["status"] == "failed" for p in papers)
+    sources_complete = _retrieval_sources_complete(health)
+    all_health_complete = bool(health) and all(h["status"] == "complete" for h in health.values())
+    failed_count = sum(1 for p in papers if p["evaluation"]["status"] == "failed")
+    if stats_out is not None:
+        stats_out.update(run_id=run_id, sources_complete=sources_complete, failed=failed_count, total=len(papers))
+    incomplete = (not all_health_complete) or failed_count > 0
     LOG.info("Run %s finished%s", run_id, " with failures / partial retrieval (see summary)" if incomplete else "")
     return 2 if incomplete else 0
 
@@ -1064,8 +1139,17 @@ def main(argv=None) -> int:
             ap.error("Cosine thresholds must be finite and between -1 and 1")
     if args.journal and any(name not in JOURNALS for name in args.journal):
         ap.error("Unknown journal; use names from JOURNALS")
-    if args.catch_up and (args.start or args.resume or args.labels):
-        ap.error("--catch-up cannot be combined with --start, --resume, or --labels")
+    if args.catch_up and (args.start or args.resume or args.labels or args.dig_back):
+        ap.error("--catch-up cannot be combined with --start, --resume, --labels, or --dig-back")
+    if args.dig_back and (args.resume or args.labels or args.ingest_only or args.mode != "backfill"):
+        ap.error("--dig-back requires backfill mode and cannot be combined with --resume, --labels, or --ingest-only")
+    if args.max_chunks is not None and args.max_chunks <= 0:
+        ap.error("--max-chunks must be a positive integer")
+    prev_sigterm = None
+    if args.dig_back or args.catch_up:
+        def _handle_sigterm(_signum, _frame):
+            raise KeyboardInterrupt
+        prev_sigterm = signal.signal(signal.SIGTERM, _handle_sigterm)
     db = Archive(args.db)
     try:
         if args.labels:
@@ -1073,6 +1157,65 @@ def main(argv=None) -> int:
             return 0
         if args.resume:
             return _run_window(db, ap, args)
+        if args.dig_back:
+            floor = parse_time(args.start) if args.start else datetime(1991, 8, 1, tzinfo=UTC)
+            if args.end:
+                cursor = parse_time(args.end)
+                if cursor.time() != datetime.min.time():
+                    ap.error("Backfill boundaries must be UTC midnight dates because Crossref publication filters use calendar dates")
+            else:
+                cursor = earliest_archive_date(db)
+                if cursor is None:
+                    cursor = now().replace(hour=0, minute=0, second=0, microsecond=0)
+                    LOG.info("No previous archive dates found; digging backward from %s", iso(cursor))
+                cursor = cursor.replace(hour=0, minute=0, second=0, microsecond=0)
+            if floor.time() != datetime.min.time():
+                ap.error("Backfill boundaries must be UTC midnight dates because Crossref publication filters use calendar dates")
+            if cursor <= floor:
+                LOG.info("Archive already reaches %s (at or before floor %s); nothing to dig back.", iso(cursor), iso(floor))
+                return 0
+            LOG.info("Dig-back mode: stepping backward from %s in %s-day chunks (floor %s%s). Press Ctrl-C or send SIGTERM to stop cleanly and resume later.",
+                     iso(cursor), args.chunk_days, iso(floor), f", max {args.max_chunks} chunks" if args.max_chunks else ", unlimited")
+            completed = 0
+            step = timedelta(days=args.chunk_days)
+            while cursor > floor and (args.max_chunks is None or completed < args.max_chunks):
+                resumable = find_resumable_run(db, cursor, args)
+                stats: dict = {}
+                if resumable:
+                    res_id, win_start, win_end = resumable
+                    LOG.info("Dig-back chunk #%s: resuming interrupted run %s (%s to %s)",
+                             completed + 1, res_id, iso(win_start), iso(win_end))
+                    rc = _run_window(db, ap, args, win_start, win_end, resume_run_id=res_id, stats_out=stats)
+                else:
+                    win_end = cursor
+                    win_start = max(floor, cursor - step)
+                    LOG.info("Dig-back chunk #%s: %s to %s", completed + 1, iso(win_start), iso(win_end))
+                    rc = _run_window(db, ap, args, win_start, win_end, stats_out=stats)
+                if rc != 0:
+                    total = stats.get("total", 0)
+                    failed = stats.get("failed", 0)
+                    fail_pct = (100.0 * failed / total) if total else 0.0
+                    if not stats.get("sources_complete"):
+                        LOG.warning("Stopping dig-back after chunk %s to %s due to incomplete source retrieval (rc=%s). Re-run --dig-back to retry.",
+                                    iso(win_start), iso(win_end), rc)
+                        return rc
+                    if total > 0 and fail_pct >= 5.0:
+                        if stats.get("run_id"):
+                            db.conn.execute("UPDATE runs SET completed_at=NULL WHERE id=?", (stats["run_id"],))
+                            db.conn.commit()
+                        LOG.warning("Stopping dig-back after chunk %s to %s due to high evaluation failure rate (%s/%s = %.1f%%). Run %s left resumable; fix the LLM endpoint and re-run --dig-back to retry only failed papers.",
+                                    iso(win_start), iso(win_end), failed, total, fail_pct, stats.get("run_id", "?"))
+                        return rc
+                    if failed > 0:
+                        LOG.warning("Chunk %s to %s had %s/%s (%.2f%%) failed evaluations with complete retrieval; continuing deeper into the past.",
+                                    iso(win_start), iso(win_end), failed, total, fail_pct)
+                    else:
+                        LOG.warning("Chunk %s to %s had partial optional abstract enrichment with complete retrieval; continuing deeper into the past.",
+                                    iso(win_start), iso(win_end))
+                cursor = win_start
+                completed += 1
+            LOG.info("Dig-back finished cleanly after %s chunk(s); earliest covered date is now %s.", completed, iso(cursor))
+            return 0
         if args.catch_up:
             target_end = parse_time(args.end) if args.end else now().replace(hour=0, minute=0, second=0, microsecond=0)
             target_start = last_archive_date(db)
@@ -1099,9 +1242,14 @@ def main(argv=None) -> int:
         start = parse_time(args.start) if args.start else end - timedelta(days=args.chunk_days)
         return _run_window(db, ap, args, start, end)
     except KeyboardInterrupt:
-        LOG.warning("Interrupted. Saved records/evaluations remain available; resume using the logged run ID.")
+        if args.dig_back:
+            LOG.warning("Stopped dig-back cleanly. Saved records and evaluations remain in the DB; run with --dig-back again later to resume right where you left off.")
+        else:
+            LOG.warning("Interrupted. Saved records/evaluations remain available; resume using the logged run ID.")
         return 130
     finally:
+        if prev_sigterm is not None:
+            signal.signal(signal.SIGTERM, prev_sigterm)
         db.close()
 
 

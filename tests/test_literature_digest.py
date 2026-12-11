@@ -333,6 +333,165 @@ class ArchiveAndConfigTests(unittest.TestCase):
             self.assertTrue((base / "digest_failed" / f"digest_needs_review_{stem}.md").exists())
             self.assertTrue((base / "digest_failed" / f"digest_failed_{stem}.md").exists())
 
+    def test_earliest_archive_date_and_resumable_run(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            db = ld.Archive(Path(tmp) / "test.db")
+            try:
+                self.assertIsNone(ld.earliest_archive_date(db))
+                rid1 = db.start_run({
+                    "mode": "backfill", "start": "2026-09-24T00:00:00+00:00", "end": "2026-10-06T00:00:00+00:00",
+                    "sources": "arxiv", "journals": list(ld.JOURNALS),
+                })
+                db.conn.execute("UPDATE runs SET completed_at=?, health=? WHERE id=?",
+                                ("2026-10-06T12:00:00+00:00", json.dumps({"arXiv": {"status": "complete"}}), rid1))
+                # An interrupted run for the preceding window whose retrieval completed should be auto-resumable,
+                # while earliest_archive_date still points at 2026-09-24.
+                rid2 = db.start_run({
+                    "mode": "backfill", "start": "2026-09-12T00:00:00+00:00", "end": "2026-09-24T00:00:00+00:00",
+                    "sources": "arxiv", "journals": list(ld.JOURNALS),
+                })
+                db.conn.execute("UPDATE runs SET health=? WHERE id=?",
+                                (json.dumps({"arXiv": {"status": "complete"}}), rid2))
+                db.conn.commit()
+
+                earliest = ld.earliest_archive_date(db)
+                self.assertEqual(earliest, ld.parse_time("2026-09-24T00:00:00+00:00"))
+                args = SimpleNamespace(mode="backfill", sources="arxiv", journal=None)
+                res = ld.find_resumable_run(db, earliest, args)
+                self.assertIsNotNone(res)
+                self.assertEqual(res[0], rid2)
+                self.assertEqual(res[1], ld.parse_time("2026-09-12T00:00:00+00:00"))
+                self.assertEqual(res[2], ld.parse_time("2026-09-24T00:00:00+00:00"))
+            finally:
+                db.close()
+
+    def test_dig_back_steps_backward_resumes_and_continues_on_minor_eval_failure(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = Path(tmp) / "test.db"
+            db = ld.Archive(db_path)
+            try:
+                rid_done = db.start_run({
+                    "mode": "backfill", "start": "2026-09-24T00:00:00+00:00", "end": "2026-10-06T00:00:00+00:00",
+                    "sources": "arxiv", "journals": list(ld.JOURNALS),
+                })
+                db.conn.execute("UPDATE runs SET completed_at=?, health=? WHERE id=?",
+                                ("2026-10-06T12:00:00+00:00", json.dumps({"arXiv": {"status": "complete"}}), rid_done))
+                rid_interrupted = db.start_run({
+                    "mode": "backfill", "start": "2026-09-12T00:00:00+00:00", "end": "2026-09-24T00:00:00+00:00",
+                    "sources": "arxiv", "journals": list(ld.JOURNALS),
+                })
+                db.conn.execute("UPDATE runs SET health=? WHERE id=?",
+                                (json.dumps({"arXiv": {"status": "complete"}}), rid_interrupted))
+                db.conn.commit()
+            finally:
+                db.close()
+
+            seen_calls = []
+
+            def fake_run_window(db_arg, ap, args, start=None, end=None, resume_run_id=None, stats_out=None):
+                seen_calls.append((ld.iso(start)[:10], ld.iso(end)[:10], resume_run_id))
+                if len(seen_calls) == 1:
+                    # First chunk: resumed interrupted run with 1/100 failed eval (<5%) -> should continue
+                    stats_out.update(run_id=resume_run_id, sources_complete=True, failed=1, total=100)
+                    return 2
+                # Second chunk: clean run
+                stats_out.update(run_id="newrun", sources_complete=True, failed=0, total=50)
+                return 0
+
+            with patch.object(ld, "_run_window", side_effect=fake_run_window):
+                rc = ld.main([
+                    "--db", str(db_path),
+                    "--output", tmp,
+                    "--sources", "arxiv",
+                    "--dig-back",
+                    "--chunk-days", "12",
+                    "--max-chunks", "2",
+                ])
+            self.assertEqual(rc, 0)
+            self.assertEqual(seen_calls, [
+                ("2026-09-12", "2026-09-24", rid_interrupted),
+                ("2026-08-31", "2026-09-12", None),
+            ])
+
+    def test_dig_back_stops_on_high_eval_failure_and_leaves_run_resumable(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = Path(tmp) / "test.db"
+            db = ld.Archive(db_path)
+            try:
+                rid_done = db.start_run({
+                    "mode": "backfill", "start": "2026-09-24T00:00:00+00:00", "end": "2026-10-06T00:00:00+00:00",
+                    "sources": "arxiv", "journals": list(ld.JOURNALS),
+                })
+                db.conn.execute(
+                    "UPDATE runs SET completed_at=?, health=? WHERE id=?",
+                    ("2026-10-06T12:00:00+00:00",
+                     json.dumps({"arXiv": {"status": "complete"}, "Abstract enrichment": {"status": "partial"}}),
+                     rid_done),
+                )
+                db.conn.commit()
+            finally:
+                db.close()
+
+            created_id = []
+
+            def fake_run_high_fail(db_arg, ap, args, start=None, end=None, resume_run_id=None, stats_out=None):
+                rid = db_arg.start_run({
+                    "mode": args.mode, "start": ld.iso(start), "end": ld.iso(end),
+                    "sources": args.sources, "journals": args.journal or list(ld.JOURNALS),
+                })
+                db_arg.conn.execute(
+                    "UPDATE runs SET completed_at=?, health=? WHERE id=?",
+                    ("2026-12-11T00:00:00+00:00", json.dumps({"arXiv": {"status": "complete"}}), rid),
+                )
+                db_arg.conn.commit()
+                created_id.append(rid)
+                stats_out.update(run_id=rid, sources_complete=True, failed=10, total=100)
+                return 2
+
+            with patch.object(ld, "_run_window", side_effect=fake_run_high_fail):
+                rc = ld.main(["--db", str(db_path), "--output", tmp, "--sources", "arxiv", "--dig-back", "--chunk-days", "12"])
+            self.assertEqual(rc, 2)
+
+            db = ld.Archive(db_path)
+            try:
+                # Partial optional abstract enrichment on rid_done did not hide 2026-09-24,
+                # and high-failure chunk was left resumable instead of advancing earliest_archive_date.
+                earliest = ld.earliest_archive_date(db)
+                self.assertEqual(earliest, ld.parse_time("2026-09-24T00:00:00+00:00"))
+                args = SimpleNamespace(mode="backfill", sources="arxiv", journal=None)
+                res = ld.find_resumable_run(db, earliest, args)
+                self.assertIsNotNone(res)
+                self.assertEqual(res[0], created_id[0])
+            finally:
+                db.close()
+
+    def test_dig_back_stops_on_incomplete_source_retrieval(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = Path(tmp) / "test.db"
+            db = ld.Archive(db_path)
+            try:
+                rid_done = db.start_run({
+                    "mode": "backfill", "start": "2026-09-24T00:00:00+00:00", "end": "2026-10-06T00:00:00+00:00",
+                    "sources": "arxiv", "journals": list(ld.JOURNALS),
+                })
+                db.conn.execute("UPDATE runs SET completed_at=?, health=? WHERE id=?",
+                                ("2026-10-06T12:00:00+00:00", json.dumps({"arXiv": {"status": "complete"}}), rid_done))
+                db.conn.commit()
+            finally:
+                db.close()
+
+            calls = []
+
+            def fake_partial_source(db_arg, ap, args, start=None, end=None, resume_run_id=None, stats_out=None):
+                calls.append((ld.iso(start)[:10], ld.iso(end)[:10]))
+                stats_out.update(run_id="partialrun", sources_complete=False, failed=0, total=10)
+                return 2
+
+            with patch.object(ld, "_run_window", side_effect=fake_partial_source):
+                rc = ld.main(["--db", str(db_path), "--output", tmp, "--sources", "arxiv", "--dig-back", "--max-chunks", "3"])
+            self.assertEqual(rc, 2)
+            self.assertEqual(calls, [("2026-09-12", "2026-09-24")])
+
 
 if __name__ == "__main__":
     unittest.main()
